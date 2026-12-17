@@ -43,6 +43,117 @@ The checks are themselves tested: a gallery of deliberately broken agents,
 each with one planted bug, must be caught by the matching check. If a check
 gets weaker, CI goes red.
 
+## Architecture and flow
+
+### Architecture diagram
+
+This shows the parts of the lab and how a scenario moves from the command line through the agent loop to the checks and reports.
+
+```mermaid
+flowchart TB
+    subgraph Interface["Command line, cli.py"]
+        direction LR
+        SUITE["agentlab suite"]
+        GALLERY["agentlab gallery"]
+        TRACECMD["agentlab trace NAME"]
+    end
+
+    subgraph Cases["Test cases, scenarios.py"]
+        direction LR
+        SCEN["SCENARIOS<br/>9 tasks with expectations"]
+        FAIL["FAILURE_CASES<br/>6 broken agents"]
+    end
+
+    subgraph Models["Models, model.py"]
+        direction LR
+        RULE["RuleModel<br/>reference agent"]
+        SCRIPT["ScriptedModel<br/>one planted bug each"]
+        LLM["Your own model<br/>next_action method"]
+    end
+
+    RUNNER["run_scenario, run_suite,<br/>run_failure_gallery<br/>evaluate.py"]
+
+    subgraph Loop["Agent loop, agent.py"]
+        AGENT["Agent.run<br/>step budget max_steps 8<br/>loop guard max_repeats 2"]
+    end
+
+    subgraph Tools["Tools, tools.py"]
+        REG["ToolRegistry<br/>validate, then call"]
+        DEMO["5 demo tools<br/>calculator, get_weather, convert_units,<br/>lookup_order, search_docs"]
+        OUTAGE["Outage injection<br/>ToolUnavailable error"]
+    end
+
+    TRACE["Trace and Step<br/>trace.py"]
+
+    subgraph Checks["Checks, checks.py"]
+        RUNCHECKS["run_checks<br/>7 checks, one Finding each"]
+        REPORT["CheckReport<br/>pass or fail with reason"]
+    end
+
+    subgraph Outputs["Outputs"]
+        direction LR
+        FILES[("suite.md, suite.json,<br/>gallery.md, traces/*.jsonl")]
+        EXIT["Exit code 0 or 1"]
+    end
+
+    CI["GitHub Actions ci.yml<br/>pytest, suite, gallery"]
+
+    SUITE --> SCEN
+    GALLERY --> FAIL
+    TRACECMD -.-> SCEN
+    TRACECMD -.-> FAIL
+    SCEN --> RUNNER
+    FAIL --> RUNNER
+    RULE -- "for scenarios" --> RUNNER
+    SCRIPT -- "for broken agents" --> RUNNER
+    LLM -.-> AGENT
+    RUNNER -- "fresh registry per scenario" --> REG
+    RUNNER --> AGENT
+    AGENT -- "tool call" --> REG
+    REG --> DEMO
+    OUTAGE -.-> REG
+    AGENT -- "every step" --> TRACE
+    TRACE --> RUNCHECKS
+    RUNCHECKS --> REPORT
+    REPORT --> FILES
+    REPORT --> EXIT
+    CI -.-> SUITE
+    CI -.-> GALLERY
+```
+
+`agentlab suite` runs the 9 normal scenarios with the honest `RuleModel`, and `agentlab gallery` runs the 6 broken agents, each a `ScriptedModel` with one planted bug. For each one, `run_scenario` builds a fresh `ToolRegistry`, switching a tool off when the scenario asks for an outage, and hands it to `Agent.run`. Every tool call goes through the registry's schema check before the tool runs, and every step is written to the `Trace`. When the run ends, `run_checks` reads the whole trace and the results become the Markdown and JSON reports, the JSONL traces and the exit code.
+
+### Step-by-step flow
+
+This is what happens for one scenario, from the first model call to the exit code.
+
+```mermaid
+flowchart TD
+    START(["Start: agentlab suite or gallery"]) --> SETUP["run_scenario builds the tool registry<br/>with any outages switched on"]
+    SETUP --> ASK["Model picks the next action<br/>from the task and history"]
+    ASK --> FINAL{"Final answer?"}
+    FINAL -- "yes" --> ANSWERED["Record the answer<br/>stop reason answered"]
+    FINAL -- "no, tool call" --> REPEAT{"Same tool and arguments<br/>already made 2 times?"}
+    REPEAT -- "yes" --> BLOCKED["Record a guard step<br/>stop reason loop_detected"]
+    REPEAT -- "no" --> VALID{"Arguments pass<br/>the tool schema?"}
+    VALID -- "no" --> BADARGS["Record InvalidArguments error<br/>tool never runs"]
+    VALID -- "yes" --> CALL["Run the tool and record<br/>its result or its error"]
+    BADARGS --> BUDGET{"Steps left out of 8?"}
+    CALL --> BUDGET
+    BUDGET -- "yes" --> ASK
+    BUDGET -- "no" --> MAXED["Stop reason max_steps"]
+    ANSWERED --> CHECKS["run_checks applies the 7 checks"]
+    BLOCKED --> CHECKS
+    MAXED --> CHECKS
+    CHECKS --> MORE{"More scenarios?"}
+    MORE -- "yes" --> SETUP
+    MORE -- "no" --> GOAL{"suite: every check passed?<br/>gallery: every planted bug caught?"}
+    GOAL -- "yes" --> PASS(["Exit 0"])
+    GOAL -- "no" --> FAILED(["Exit 1: CI goes red"])
+```
+
+Each step has three guards in order: a final answer ends the run, a third identical tool call is blocked by the loop guard, and arguments that fail the schema are recorded as an error without running the tool. A failed tool, including one switched off by an outage, never crashes the loop; its error is recorded and the model gets another turn. The run also stops after 8 steps. At the end, `suite` passes only if the reference agent passes every check, and `gallery` passes only if each broken agent fails the check it was built to trip.
+
 ## Quick start
 
 ```bash
